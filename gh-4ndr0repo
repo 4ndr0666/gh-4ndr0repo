@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""gh-4ndr0repo — Zero-dependency GitHub CLI extension to scaffold, harden, and audit repos.
+
+Install locally:
+  mkdir -p ~/.local/share/gh/extensions/gh-4ndr0repo
+  cp gh-4ndr0repo ~/.local/share/gh/extensions/gh-4ndr0repo/gh-4ndr0repo
+  chmod +x ~/.local/share/gh/extensions/gh-4ndr0repo/gh-4ndr0repo
+
+Or publish as 4ndr0666/gh-4ndr0repo and run:
+  gh extension install 4ndr0666/gh-4ndr0repo
+
+Usage:
+  gh 4ndr0repo scaffold [--lang auto|js|py|rust|sh] [--force]
+  gh 4ndr0repo harden [owner/repo] [--desc ...] [--homepage ...] [--topics a,b,c] [--checks "CI,CodeQL (actions)"] [--dry-run]
+  gh 4ndr0repo audit [owner/repo]
+  gh 4ndr0repo init [owner/repo] [options...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+VERSION = "1.0.0"
+DEFAULT_OWNER = "4ndr0666"
+
+
+def run(cmd: list[str], *, input_text: str | None = None, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def detect_repo_slug(explicit: str | None) -> str:
+    if explicit:
+        return explicit.strip()
+    res = run(["git", "remote", "get-url", "origin"])
+    if res.returncode == 0:
+        url = res.stdout.strip()
+        m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", url)
+        if m:
+            return m.group(1)
+    res = run(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    sys.exit("error: could not detect owner/repo; pass owner/repo explicitly or run inside a GitHub repo.")
+
+
+def detect_stack(root: Path, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if (root / "package.json").exists():
+        return "js"
+    if (root / "Cargo.toml").exists():
+        return "rust"
+    if (root / "pyproject.toml").exists() or (root / "requirements.txt").exists() or list(root.glob("*.py")):
+        return "py"
+    return "sh"
+
+
+def codeql_languages(stack: str) -> list[str]:
+    mapping = {
+        "js": ["actions", "javascript-typescript"],
+        "py": ["actions", "python"],
+        "rust": ["actions", "rust"],
+        "sh": ["actions"],
+    }
+    return mapping.get(stack, ["actions"])
+
+
+def default_checks(stack: str) -> list[str]:
+    checks = ["Build & Verify"]
+    for lang in codeql_languages(stack):
+        checks.append(f"CodeQL ({lang})")
+    return checks
+
+
+def write_file(path: Path, content: str, *, force: bool, dry_run: bool) -> str:
+    if path.exists() and not force:
+        return "SKIP (exists)"
+    if dry_run:
+        return "DRY-RUN (would write)"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8", newline="\n")
+    return "WROTE"
+
+
+def render_templates(repo_slug: str, stack: str, year: int) -> dict[str, str]:
+    owner, repo = repo_slug.split("/", 1) if "/" in repo_slug else (DEFAULT_OWNER, repo_slug)
+    langs = codeql_languages(stack)
+    lang_yaml = ", ".join(langs)
+
+    ecosystems = [
+        """  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(ci)"
+"""
+    ]
+    if stack == "js":
+        ecosystems.append(
+            """  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore(deps)"
+"""
+        )
+    elif stack == "py":
+        ecosystems.append(
+            """  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore(deps)"
+"""
+        )
+    elif stack == "rust":
+        ecosystems.append(
+            """  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore(deps)"
+"""
+        )
+
+    if stack == "js":
+        ci_steps = """      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install & verify
+        run: |
+          if [ -f package-lock.json ]; then npm ci; fi
+          if npm run | grep -q "verify:all"; then npm run verify:all; else npm test; fi
+"""
+    elif stack == "py":
+        ci_steps = """      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify
+        run: |
+          python3 -m compileall -q .
+          if [ -d tests ]; then python3 -m unittest discover -s tests; fi
+"""
+    elif stack == "rust":
+        ci_steps = """      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Verify
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+"""
+    else:
+        ci_steps = """      - name: Shell syntax check
+        run: |
+          find . -maxdepth 3 -name "*.sh" -print0 | xargs -0 -r -n1 bash -n
+"""
+
+    return {
+        "LICENSE": f"""MIT License
+
+Copyright (c) {year} {owner}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+""",
+        "THIRD_PARTY_LICENSES.md": """# Third-Party Licenses
+
+First-party sources in this repository are licensed under the [MIT License](LICENSE).
+
+Any vendored third-party components under `vendor/` remain under their respective upstream licenses.
+""",
+        "SECURITY.md": f"""# Security Policy
+
+## Reporting a Vulnerability
+
+Please report security issues privately using GitHub **Private Vulnerability Reporting**:
+https://github.com/{owner}/{repo}/security/advisories/new
+
+Do not open public issues for undisclosed vulnerabilities.
+""",
+        "CONTRIBUTING.md": f"""# Contributing to {repo}
+
+## Workflow
+1. Make focused, minimal changes against `main`.
+2. Run the repository's verification / test suite locally before opening a PR.
+3. Keep generated artifacts drift-free and sign your commits.
+""",
+        ".github/ISSUE_TEMPLATE/bug_report.yml": """name: Bug Report
+description: Report a bug, regression, or failed verification gate.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "OS / runtime / version"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or output
+      render: shell
+""",
+        ".github/pull_request_template.md": """## Summary
+- 
+
+## Verification
+- [ ] Local build and tests pass
+- [ ] Zero unintended diff or build drift
+- [ ] Commits are signed
+""",
+        ".github/dependabot.yml": "version: 2\nupdates:\n" + "".join(ecosystems),
+        ".github/codeql/codeql-config.yml": f"""name: "{repo} CodeQL Config"
+
+paths-ignore:
+  - dist
+  - vendor
+  - kernel
+  - build
+  - target
+""",
+        ".github/workflows/codeql.yml": f"""name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    name: CodeQL (${{{{ matrix.language }}}})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [{lang_yaml}]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{{{ matrix.language }}}}
+          config-file: ./.github/codeql/codeql-config.yml
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+""",
+        ".github/workflows/ci.yml": f"""name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{{{ github.workflow }}}}-${{{{ github.ref }}}}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build & Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+{ci_steps}""",
+        ".github/workflows/release.yml": f"""name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Create archive & checksums
+        run: |
+          TAG="${{GITHUB_REF_NAME}}"
+          git archive --format=tar.gz --prefix="{repo}-${{TAG}}/" -o "{repo}-${{TAG}}.tar.gz" HEAD
+          sha256sum "{repo}-${{TAG}}.tar.gz" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+        run: |
+          TAG="${{GITHUB_REF_NAME}}"
+          gh release create "${{TAG}}" \\
+            "{repo}-${{TAG}}.tar.gz" \\
+            "SHA256SUMS.txt" \\
+            --title "{repo} ${{TAG}}" \\
+            --generate-notes
+""",
+    }
+
+
+def gh_api(method: str, endpoint: str, payload: dict[str, Any] | None = None, *, dry_run: bool = False) -> tuple[bool, Any]:
+    if dry_run:
+        print(f"[DRY-RUN] gh api -X {method} {endpoint}")
+        if payload is not None:
+            print(json.dumps(payload, indent=2))
+        return True, {}
+    cmd = ["gh", "api", "--method", method, "-H", "Accept: application/vnd.github+json", endpoint]
+    input_text = None
+    if payload is not None:
+        cmd.extend(["--input", "-"])
+        input_text = json.dumps(payload)
+    res = run(cmd, input_text=input_text)
+    if res.returncode != 0:
+        return False, (res.stderr.strip() or res.stdout.strip())
+    out = res.stdout.strip()
+    if not out:
+        return True, {}
+    try:
+        return True, json.loads(out)
+    except json.JSONDecodeError:
+        return True, out
+
+
+def cmd_scaffold(args: argparse.Namespace) -> int:
+    root = Path(args.dir).resolve()
+    repo_slug = args.repo or (detect_repo_slug(None) if (root / ".git").exists() else f"{DEFAULT_OWNER}/{root.name}")
+    stack = detect_stack(root, args.lang)
+    year = datetime.date.today().year
+    templates = render_templates(repo_slug, stack, year)
+
+    print(f"[SCAFFOLD] repo={repo_slug} stack={stack} dir={root}")
+    for rel, content in templates.items():
+        status = write_file(root / rel, content, force=args.force, dry_run=args.dry_run)
+        print(f"  {status:22s} {rel}")
+    return 0
+
+
+def cmd_harden(args: argparse.Namespace) -> int:
+    repo_slug = detect_repo_slug(args.repo)
+    stack = detect_stack(Path.cwd(), args.lang)
+    checks = [c.strip() for c in args.checks.split(",") if c.strip()] if args.checks else default_checks(stack)
+
+    print(f"[HARDEN] target={repo_slug} dry_run={args.dry_run}")
+
+    repo_patch: dict[str, Any] = {
+        "has_issues": True,
+        "has_wiki": False,
+        "has_projects": False,
+        "delete_branch_on_merge": True,
+        "allow_squash_merge": True,
+        "allow_rebase_merge": True,
+        "allow_merge_commit": False,
+        "security_and_analysis": {
+            "secret_scanning": {"status": "enabled"},
+            "secret_scanning_push_protection": {"status": "enabled"},
+        },
+    }
+    if args.desc:
+        repo_patch["description"] = args.desc
+    if args.homepage:
+        repo_patch["homepage"] = args.homepage
+
+    ok, out = gh_api("PATCH", f"/repos/{repo_slug}", repo_patch, dry_run=args.dry_run)
+    print(f"  [{'OK' if ok else 'WARN'}] repo settings + secret scanning" + ("" if ok else f": {out}"))
+
+    if args.topics:
+        names = [t.strip().lower() for t in args.topics.split(",") if t.strip()]
+        ok, out = gh_api("PUT", f"/repos/{repo_slug}/topics", {"names": names}, dry_run=args.dry_run)
+        print(f"  [{'OK' if ok else 'WARN'}] topics ({len(names)})" + ("" if ok else f": {out}"))
+
+    for label, path in [
+        ("dependabot alerts", f"/repos/{repo_slug}/vulnerability-alerts"),
+        ("dependabot security updates", f"/repos/{repo_slug}/automated-security-fixes"),
+        ("private vulnerability reporting", f"/repos/{repo_slug}/private-vulnerability-reporting"),
+    ]:
+        ok, out = gh_api("PUT", path, dry_run=args.dry_run)
+        print(f"  [{'OK' if ok else 'WARN'}] {label}" + ("" if ok else f": {out}"))
+
+    rules: list[dict[str, Any]] = [
+        {"type": "deletion"},
+        {"type": "non_fast_forward"},
+        {"type": "required_linear_history"},
+    ]
+    if not args.no_signed_commits:
+        rules.append({"type": "required_signatures"})
+    if checks:
+        rules.append(
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "do_not_enforce_on_create": False,
+                    "required_status_checks": [{"context": c} for c in checks],
+                },
+            }
+        )
+
+    ruleset_payload = {
+        "name": args.ruleset_name,
+        "target": "branch",
+        "enforcement": "active",
+        "conditions": {
+            "ref_name": {
+                "include": ["~DEFAULT_BRANCH"],
+                "exclude": [],
+            }
+        },
+        "bypass_actors": [
+            {
+                "actor_id": 5,
+                "actor_type": "RepositoryRole",
+                "bypass_mode": "always",
+            }
+        ],
+        "rules": rules,
+    }
+
+    existing_id = None
+    if not args.dry_run:
+        ok_rs, rs_list = gh_api("GET", f"/repos/{repo_slug}/rulesets")
+        if ok_rs and isinstance(rs_list, list):
+            for rs in rs_list:
+                if rs.get("name") == args.ruleset_name:
+                    existing_id = rs.get("id")
+                    break
+
+    if existing_id:
+        ok, out = gh_api("PUT", f"/repos/{repo_slug}/rulesets/{existing_id}", ruleset_payload, dry_run=args.dry_run)
+        action = f"updated ruleset #{existing_id}"
+    else:
+        ok, out = gh_api("POST", f"/repos/{repo_slug}/rulesets", ruleset_payload, dry_run=args.dry_run)
+        action = f"created ruleset '{args.ruleset_name}'"
+    print(f"  [{'OK' if ok else 'WARN'}] {action}" + ("" if ok else f": {out}"))
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    repo_slug = detect_repo_slug(args.repo)
+    print(f"[AUDIT] {repo_slug}")
+
+    ok, repo = gh_api("GET", f"/repos/{repo_slug}")
+    if not ok or not isinstance(repo, dict):
+        sys.exit(f"error: failed to fetch {repo_slug}: {repo}")
+
+    spdx = (repo.get("license") or {}).get("spdx_id") or "MISSING"
+    sec = repo.get("security_and_analysis") or {}
+    ss = (sec.get("secret_scanning") or {}).get("status", "unknown")
+    pp = (sec.get("secret_scanning_push_protection") or {}).get("status", "unknown")
+
+    print(f"  License        : {spdx} ({'PASS' if spdx not in ('MISSING', 'NOASSERTION') else 'FAIL'})")
+    print(f"  Description    : {'SET' if repo.get('description') else 'MISSING'}")
+    print(f"  Homepage       : {repo.get('homepage') or 'MISSING'}")
+    print(f"  Topics         : {len(repo.get('topics') or [])}")
+    print(f"  Secret Scan    : {ss} | Push Protection: {pp}")
+
+    ok_rs, rs = gh_api("GET", f"/repos/{repo_slug}/rulesets")
+    print(f"  Rulesets       : {len(rs) if ok_rs and isinstance(rs, list) else 'UNAVAILABLE'}")
+
+    ok_cp, cp = gh_api("GET", f"/repos/{repo_slug}/community/profile")
+    if ok_cp and isinstance(cp, dict):
+        print(f"  Community      : {cp.get('health_percentage')}%")
+
+    default_branch = repo.get("default_branch", "main")
+    ok_c, commit = gh_api("GET", f"/repos/{repo_slug}/commits/{default_branch}")
+    if ok_c and isinstance(commit, dict) and commit.get("sha"):
+        sha = commit["sha"]
+        ok_cr, crs = gh_api("GET", f"/repos/{repo_slug}/commits/{sha}/check-runs")
+        if ok_cr and isinstance(crs, dict):
+            print(f"  HEAD ({sha[:7]}) checks:")
+            for cr in crs.get("check_runs", []):
+                print(f"    - {cr['name']}: {cr['status']} / {cr['conclusion']}")
+
+    ok_al, alerts = gh_api("GET", f"/repos/{repo_slug}/code-scanning/alerts?state=open")
+    if ok_al and isinstance(alerts, list):
+        print(f"  CodeQL Open    : {len(alerts)}")
+
+    ok_rel, rels = gh_api("GET", f"/repos/{repo_slug}/releases?per_page=1")
+    if ok_rel and isinstance(rels, list):
+        latest = rels[0]["tag_name"] if rels else "NONE"
+        print(f"  Latest Release : {latest}")
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    cmd_scaffold(args)
+    return cmd_harden(args)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="gh 4ndr0repo",
+        description="Scaffold, harden, and audit GitHub repositories with 4ndr0666 defaults.",
+    )
+    p.add_argument("--version", action="version", version=f"gh-4ndr0repo {VERSION}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add_scaffold_flags(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--dir", default=".", help="Target local directory (default: .)")
+        sp.add_argument("--lang", choices=["auto", "js", "py", "rust", "sh"], default="auto")
+        sp.add_argument("--force", action="store_true", help="Overwrite existing scaffolded files")
+
+    def add_harden_flags(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--desc", help="Repository About description")
+        sp.add_argument("--homepage", help="Repository homepage URL")
+        sp.add_argument("--topics", help="Comma-separated repository topics")
+        sp.add_argument("--checks", help="Comma-separated required status check contexts")
+        sp.add_argument("--ruleset-name", default="main-protection", help="Branch ruleset name")
+        sp.add_argument("--no-signed-commits", action="store_true", help="Do not require signed commits")
+
+    sp_s = sub.add_parser("scaffold", help="Generate LICENSE, SECURITY, templates, CI, CodeQL, Dependabot, Release")
+    sp_s.add_argument("repo", nargs="?", help="Optional owner/repo slug")
+    add_scaffold_flags(sp_s)
+    sp_s.add_argument("--dry-run", action="store_true")
+    sp_s.set_defaults(func=cmd_scaffold)
+
+    sp_h = sub.add_parser("harden", help="Configure GitHub repo settings, security features, topics, and main ruleset")
+    sp_h.add_argument("repo", nargs="?", help="Optional owner/repo slug (auto-detected from git remote)")
+    sp_h.add_argument("--lang", choices=["auto", "js", "py", "rust", "sh"], default="auto")
+    add_harden_flags(sp_h)
+    sp_h.add_argument("--dry-run", action="store_true")
+    sp_h.set_defaults(func=cmd_harden)
+
+    sp_a = sub.add_parser("audit", help="Audit live GitHub license, checks, rulesets, CodeQL alerts, and community health")
+    sp_a.add_argument("repo", nargs="?", help="Optional owner/repo slug (auto-detected from git remote)")
+    sp_a.set_defaults(func=cmd_audit)
+
+    sp_i = sub.add_parser("init", help="Run scaffold + harden in one command")
+    sp_i.add_argument("repo", nargs="?", help="Optional owner/repo slug")
+    add_scaffold_flags(sp_i)
+    add_harden_flags(sp_i)
+    sp_i.add_argument("--dry-run", action="store_true")
+    sp_i.set_defaults(func=cmd_init)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,8 @@
+name: "gh-4ndr0repo CodeQL Config"
+
+paths-ignore:
+  - dist
+  - vendor
+  - kernel
+  - build
+  - target
