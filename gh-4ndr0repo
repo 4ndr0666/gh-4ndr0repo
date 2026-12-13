@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_OWNER = "4ndr0666"
 
 
@@ -83,6 +83,34 @@ def default_checks(stack: str) -> list[str]:
     for lang in codeql_languages(stack):
         checks.append(f"CodeQL ({lang})")
     return checks
+
+
+
+def has_existing_workflow(root: Path, keywords: tuple[str, ...]) -> str | None:
+    wf_dir = root / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return None
+    for f in sorted(wf_dir.iterdir()):
+        if f.suffix in (".yml", ".yaml"):
+            low = f.name.lower()
+            if any(k in low for k in keywords):
+                return f.name
+    return None
+
+
+def discover_live_checks(repo_slug: str, default_branch: str) -> list[str]:
+    ok_c, commit = gh_api("GET", f"/repos/{repo_slug}/commits/{default_branch}")
+    if not ok_c or not isinstance(commit, dict) or not commit.get("sha"):
+        return []
+    ok_cr, crs = gh_api("GET", f"/repos/{repo_slug}/commits/{commit['sha']}/check-runs")
+    if not ok_cr or not isinstance(crs, dict):
+        return []
+    names: list[str] = []
+    for cr in crs.get("check_runs", []):
+        name = cr.get("name")
+        if name and cr.get("conclusion") == "success" and name not in names:
+            names.append(name)
+    return names
 
 
 def write_file(path: Path, content: str, *, force: bool, dry_run: bool) -> str:
@@ -145,7 +173,7 @@ def render_templates(repo_slug: str, stack: str, year: int) -> dict[str, str]:
 
     if stack == "js":
         ci_steps = """      - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -156,7 +184,7 @@ def render_templates(repo_slug: str, stack: str, year: int) -> dict[str, str]:
 """
     elif stack == "py":
         ci_steps = """      - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -301,17 +329,17 @@ jobs:
         language: [{lang_yaml}]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: ${{{{ matrix.language }}}}
           config-file: ./.github/codeql/codeql-config.yml
           queries: security-extended
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
 """,
         ".github/workflows/ci.yml": f"""name: CI
 
@@ -336,7 +364,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
 {ci_steps}""",
         ".github/workflows/release.yml": f"""name: Release
@@ -356,7 +384,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Create archive & checksums
         run: |
@@ -409,24 +437,56 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     year = datetime.date.today().year
     templates = render_templates(repo_slug, stack, year)
 
+    existing_ci = has_existing_workflow(root, ("ci", "test", "build", "check", "rust", "node", "python"))
+    existing_codeql = has_existing_workflow(root, ("codeql", "security"))
+    existing_release = has_existing_workflow(root, ("release", "publish"))
+
     print(f"[SCAFFOLD] repo={repo_slug} stack={stack} dir={root}")
     for rel, content in templates.items():
-        status = write_file(root / rel, content, force=args.force, dry_run=args.dry_run)
-        print(f"  {status:22s} {rel}")
+        target = root / rel
+        if not args.force:
+            if rel == ".github/workflows/ci.yml" and existing_ci and not target.exists():
+                print(f"  {'SKIP (found ' + existing_ci + ')':28s} {rel}")
+                continue
+            if rel == ".github/workflows/codeql.yml" and existing_codeql and not target.exists():
+                print(f"  {'SKIP (found ' + existing_codeql + ')':28s} {rel}")
+                continue
+            if rel == ".github/workflows/release.yml" and existing_release and not target.exists():
+                print(f"  {'SKIP (found ' + existing_release + ')':28s} {rel}")
+                continue
+        status = write_file(target, content, force=args.force, dry_run=args.dry_run)
+        print(f"  {status:28s} {rel}")
+
+    lic_path = root / "LICENSE"
+    if lic_path.exists() and not args.force:
+        lic_txt = lic_path.read_text(encoding="utf-8", errors="ignore")
+        if "MIT License" in lic_txt and ("Third-Party" in lic_txt or "---" in lic_txt):
+            print("  [HINT] LICENSE has trailing third-party text (may cause GitHub NOASSERTION); re-run with --force or move notes to THIRD_PARTY_LICENSES.md.")
     return 0
 
 
 def cmd_harden(args: argparse.Namespace) -> int:
     repo_slug = detect_repo_slug(args.repo)
     stack = detect_stack(Path.cwd(), args.lang)
-    checks = [c.strip() for c in args.checks.split(",") if c.strip()] if args.checks else default_checks(stack)
 
-    print(f"[HARDEN] target={repo_slug} dry_run={args.dry_run}")
+    existing_repo: dict[str, Any] = {}
+    default_branch = "main"
+    if not args.dry_run:
+        ok_r, r_data = gh_api("GET", f"/repos/{repo_slug}")
+        if ok_r and isinstance(r_data, dict):
+            existing_repo = r_data
+            default_branch = r_data.get("default_branch") or "main"
+
+    if args.checks:
+        checks = [c.strip() for c in args.checks.split(",") if c.strip()]
+    else:
+        live = [] if args.dry_run else discover_live_checks(repo_slug, default_branch)
+        checks = live if live else default_checks(stack)
+
+    print(f"[HARDEN] target={repo_slug} branch={default_branch} checks={checks} dry_run={args.dry_run}")
 
     repo_patch: dict[str, Any] = {
         "has_issues": True,
-        "has_wiki": False,
-        "has_projects": False,
         "delete_branch_on_merge": True,
         "allow_squash_merge": True,
         "allow_rebase_merge": True,
@@ -436,6 +496,10 @@ def cmd_harden(args: argparse.Namespace) -> int:
             "secret_scanning_push_protection": {"status": "enabled"},
         },
     }
+    if not existing_repo.get("has_wiki"):
+        repo_patch["has_wiki"] = False
+    if not existing_repo.get("has_projects"):
+        repo_patch["has_projects"] = False
     if args.desc:
         repo_patch["description"] = args.desc
     if args.homepage:
@@ -504,6 +568,15 @@ def cmd_harden(args: argparse.Namespace) -> int:
                 if rs.get("name") == args.ruleset_name:
                     existing_id = rs.get("id")
                     break
+            if existing_id is None:
+                for rs in rs_list:
+                    if rs.get("target") == "branch":
+                        ok_d, detail = gh_api("GET", f"/repos/{repo_slug}/rulesets/{rs.get('id')}")
+                        inc = ((detail.get("conditions") or {}).get("ref_name") or {}).get("include") or [] if ok_d and isinstance(detail, dict) else []
+                        if "~DEFAULT_BRANCH" in inc:
+                            existing_id = rs.get("id")
+                            ruleset_payload["name"] = rs.get("name") or args.ruleset_name
+                            break
 
     if existing_id:
         ok, out = gh_api("PUT", f"/repos/{repo_slug}/rulesets/{existing_id}", ruleset_payload, dry_run=args.dry_run)
