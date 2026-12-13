@@ -1,40 +1,40 @@
-&lt;p align=&quot;center&quot;&gt;
-  &lt;a href=&quot;https://github.com/4ndr0666/gh-4ndr0repo/actions/workflows/ci.yml&quot;&gt;&lt;img src=&quot;https://github.com/4ndr0666/gh-4ndr0repo/actions/workflows/ci.yml/badge.svg&quot; alt=&quot;CI&quot; /&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://github.com/4ndr0666/gh-4ndr0repo/actions/workflows/codeql.yml&quot;&gt;&lt;img src=&quot;https://github.com/4ndr0666/gh-4ndr0repo/actions/workflows/codeql.yml/badge.svg&quot; alt=&quot;CodeQL&quot; /&gt;&lt;/a&gt;
-  &lt;a href=&quot;LICENSE&quot;&gt;&lt;img src=&quot;https://img.shields.io/github/license/4ndr0666/gh-4ndr0repo?color=15FFFF&amp;labelColor=0D1419&quot; alt=&quot;License: MIT&quot; /&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://github.com/4ndr0666/gh-4ndr0repo/releases&quot;&gt;&lt;img src=&quot;https://img.shields.io/github/v/release/4ndr0666/gh-4ndr0repo?color=15FFFF&amp;labelColor=0D1419&quot; alt=&quot;Release&quot; /&gt;&lt;/a&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="assets/banner.svg" alt="GH-4NDR0REPO — Zero-Dependency GitHub CLI Extension (3LG-UI-001)" width="100%" />
+</p>
 
-&lt;h1 align=&quot;center&quot;&gt;gh-4ndr0repo&lt;/h1&gt;
+<p align="center">
+  <a href="https://github.com/4ndr0666/gh-4ndr0repo/actions/workflows/ci.yml"><img src="https://github.com/4ndr0666/gh-4ndr0repo/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/4ndr0666/gh-4ndr0repo/actions/workflows/codeql.yml"><img src="https://github.com/4ndr0666/gh-4ndr0repo/actions/workflows/codeql.yml/badge.svg" alt="CodeQL" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/4ndr0666/gh-4ndr0repo?color=15FFFF&labelColor=0D1419" alt="License: MIT" /></a>
+  <a href="https://github.com/4ndr0666/gh-4ndr0repo/releases"><img src="https://img.shields.io/github/v/release/4ndr0666/gh-4ndr0repo?color=15FFFF&labelColor=0D1419" alt="Release" /></a>
+</p>
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;code&gt;Zero-Dep Python 3&lt;/code&gt; · &lt;code&gt;GitHub CLI Extension&lt;/code&gt; · &lt;code&gt;4ndr0neering-suckless&lt;/code&gt;
-&lt;/p&gt;
+<p align="center">
+  <code>3LG-UI-001</code> · <code>Zero-Dep Python 3</code> · <code>GitHub CLI Extension</code> · <code>4ndr0neering-suckless</code>
+</p>
 
 Single-file, zero-dependency `gh` CLI extension that scaffolds repository hygiene files, hardens GitHub repository settings/security/branch rulesets via the REST API, and audits live repo health in one command—no more clicking through 15 GitHub Settings tabs for every new repo.
 
----
-
 ## Requirements
 
-- [GitHub CLI (gh)](https://www.google.com/search?q=https%3A%2F%2Fcli.github.com%2F) authenticated (`gh auth status`)
+- [GitHub CLI (`gh`)](https://cli.github.com/) authenticated (`gh auth status`)
 - `git`
 - `python3` (`>=3.9`, standard library only — zero `pip` packages, zero `jq`)
 
 ## Installation
 
-### From GitHub (recommended once published)
+### From GitHub
 
 ```sh
 gh extension install 4ndr0666/gh-4ndr0repo
 ```
 
-### Local Install (from a local clone or downloaded script)
+### Local Install (from a local clone)
 
 ```sh
-mkdir -p ~/.local/share/gh/extensions/gh-4ndr0repo
-cp gh-4ndr0repo ~/.local/share/gh/extensions/gh-4ndr0repo/gh-4ndr0repo
-chmod +x ~/.local/share/gh/extensions/gh-4ndr0repo/gh-4ndr0repo
+git clone https://github.com/4ndr0666/gh-4ndr0repo.git
+cd gh-4ndr0repo
+gh extension install .
 ```
 
 Verify installation:
@@ -42,8 +42,6 @@ Verify installation:
 ```sh
 gh 4ndr0repo --version
 ```
-
----
 
 ## Quick Start
 
@@ -60,8 +58,6 @@ gh 4ndr0repo harden 4ndr0666/my-repo --dry-run
 # 3. Audit live GitHub state (license SPDX, checks, CodeQL, rulesets, community %)
 gh 4ndr0repo audit 4ndr0666/my-repo
 ```
-
----
 
 ## Commands
 
@@ -89,8 +85,6 @@ If `owner/repo` is omitted, `gh-4ndr0repo` auto-detects it from `git remote get-
 | `--no-signed-commits` | `harden`, `init` | Omit the `required_signatures` rule from the branch ruleset. |
 | `--dry-run` | `scaffold`, `harden`, `init` | Print planned writes or REST API payloads without modifying disk or GitHub. |
 
----
-
 ## What `scaffold` Generates (11 Files)
 
 - `LICENSE` — Pure standard MIT license (guarantees GitHub detects `MIT` instead of `NOASSERTION`).
@@ -104,8 +98,6 @@ If `owner/repo` is omitted, `gh-4ndr0repo` auto-detects it from `git remote get-
 - `.github/workflows/codeql.yml` — Runs `actions` + detected language with `queries: security-extended` (no false-positive Note lint spam).
 - `.github/workflows/ci.yml` — Stack-aware CI verification workflow.
 - `.github/workflows/release.yml` — Triggered on `v*.*.*` tags; archives release tarball, writes `SHA256SUMS.txt`, and publishes a GitHub Release.
-
----
 
 ## What `harden` Configures via GitHub API
 
@@ -127,8 +119,6 @@ If `gh api` reports a missing scope on rulesets or security endpoints, refresh o
 gh auth refresh -h github.com -s repo,admin:repo_hook
 ```
 
----
-
 ## License
 
-MIT License — see [LICENSE](https://www.google.com/search?q=LICENSE).
+MIT License — see [`LICENSE`](LICENSE).
