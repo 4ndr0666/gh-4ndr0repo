@@ -98,6 +98,24 @@ def has_existing_workflow(root: Path, keywords: tuple[str, ...]) -> str | None:
     return None
 
 
+_NON_PR_CHECK_EXACT = frozenset({
+    "Dependabot",
+    "Publish GitHub Release",
+    "Release",
+    "Metrics",
+    "Update README",
+    "pages build and deployment",
+    "deploy",
+})
+_NON_PR_CHECK_PREFIXES = ("Build (", "Release ", "Deploy ")
+
+
+def is_pr_eligible_check(name: str) -> bool:
+    if not name or name in _NON_PR_CHECK_EXACT:
+        return False
+    return not any(name.startswith(pfx) for pfx in _NON_PR_CHECK_PREFIXES)
+
+
 def discover_live_checks(repo_slug: str, default_branch: str) -> list[str]:
     ok_c, commit = gh_api("GET", f"/repos/{repo_slug}/commits/{default_branch}")
     if not ok_c or not isinstance(commit, dict) or not commit.get("sha"):
@@ -108,7 +126,7 @@ def discover_live_checks(repo_slug: str, default_branch: str) -> list[str]:
     names: list[str] = []
     for cr in crs.get("check_runs", []):
         name = cr.get("name")
-        if name and cr.get("conclusion") == "success" and name not in names:
+        if name and cr.get("conclusion") == "success" and is_pr_eligible_check(name) and name not in names:
             names.append(name)
     return names
 
@@ -598,16 +616,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     spdx = (repo.get("license") or {}).get("spdx_id") or "MISSING"
     sec = repo.get("security_and_analysis") or {}
-    scan_enabled = (sec.get("secret_scanning") or {}).get("status") == "enabled"
-    push_prot_enabled = (sec.get("secret_scanning_push_protection") or {}).get("status") == "enabled"
-    scan_label = "enabled" if scan_enabled else "disabled/unknown"
-    push_prot_label = "enabled" if push_prot_enabled else "disabled/unknown"
+    ss_enabled = (sec.get("secret_scanning") or {}).get("status") == "enabled"
+    pp_enabled = (sec.get("secret_scanning_push_protection") or {}).get("status") == "enabled"
+    ss_label = "enabled" if ss_enabled else "disabled/unknown"
+    pp_label = "enabled" if pp_enabled else "disabled/unknown"
 
     print(f"  License        : {spdx} ({'PASS' if spdx not in ('MISSING', 'NOASSERTION') else 'FAIL'})")
     print(f"  Description    : {'SET' if repo.get('description') else 'MISSING'}")
     print(f"  Homepage       : {repo.get('homepage') or 'MISSING'}")
     print(f"  Topics         : {len(repo.get('topics') or [])}")
-    print(f"  Secret Scan    : {scan_label} | Push Protection: {push_prot_label}")
+    print(f"  Secret Scan    : {ss_label} | Push Protection: {pp_label}")
 
     ok_rs, rs = gh_api("GET", f"/repos/{repo_slug}/rulesets")
     print(f"  Rulesets       : {len(rs) if ok_rs and isinstance(rs, list) else 'UNAVAILABLE'}")
